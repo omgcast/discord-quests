@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -91,7 +90,7 @@ TEXTS = {
 def fetch_and_save_db():
     req = urllib.request.Request(
         DETECTABLE_URL,
-        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/5.0"}
+        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/6.0"}
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -150,58 +149,6 @@ def find_steam_appid(game_name: str):
     return str(items[0].get("id"))
 
 
-def get_base_executable() -> Path:
-    if not getattr(sys, "frozen", False):
-        if "python" in Path(sys.executable).name.lower():
-            if sys.platform == "win32":
-                for name in ("pythonw.exe", "python.exe"):
-                    candidate = Path(sys.executable).parent / name
-                    if candidate.exists():
-                        return candidate
-            return Path(sys.executable)
-
-    if sys.platform == "win32":
-        for name in ("pythonw.exe", "python.exe"):
-            found = shutil.which(name)
-            if found:
-                return Path(found)
-
-        base_exe = getattr(sys, "_base_executable", None)
-        if base_exe and Path(base_exe).exists():
-            p = Path(base_exe).parent
-            for name in ("pythonw.exe", "python.exe"):
-                cand = p / name
-                if cand.exists():
-                    return cand
-
-        try:
-            out = subprocess.check_output(
-                ["py", "-0p"], text=True, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            for line in out.splitlines():
-                folder = Path(line.split()[-1])
-                for name in ("pythonw.exe", "python.exe"):
-                    cand = folder / name
-                    if cand.exists():
-                        return cand
-        except Exception:
-            pass
-
-        win_dir = Path(os.environ.get("WINDIR", r"C:\Windows"))
-        for name in ("System32\\ping.exe", "System32\\notepad.exe"):
-            cand = win_dir / name
-            if cand.exists():
-                return cand
-        raise FileNotFoundError("pythonw.exe / python.exe not found")
-    else:
-        for name in ("python3", "python"):
-            found = shutil.which(name)
-            if found:
-                return Path(found)
-        return Path(sys.executable)
-
-
 def kill_process_by_name(proc_name: str):
     if sys.platform != "win32":
         subprocess.run(["pkill", "-f", proc_name], stderr=subprocess.DEVNULL)
@@ -220,34 +167,59 @@ def kill_process_by_name(proc_name: str):
 def find_steam_dir():
     if sys.platform != "win32":
         return None
-    candidates = [
+    import winreg
+    paths = []
+    for root, key in [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
+    ]:
+        try:
+            with winreg.OpenKey(root, key) as k:
+                name = "InstallPath" if root == winreg.HKEY_LOCAL_MACHINE else "SteamPath"
+                val, _ = winreg.QueryValueEx(k, name)
+                paths.append(Path(val))
+        except OSError:
+            pass
+    for p in [
         Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Steam",
         Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Steam",
-    ]
-    for p in candidates:
-        if p.exists():
+    ]:
+        paths.append(p)
+    for p in paths:
+        if p.exists() and (p / "steamapps").exists():
             return p
     return None
+
+
+def setup_fake_steam():
+    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Steam"
+    (base / "steamapps").mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import winreg
+        key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam")
+        winreg.SetValueEx(key, "SteamPath", 0, winreg.REG_SZ, str(base))
+        winreg.CloseKey(key)
+    return base
 
 
 def create_steam_files(game_name: str, appid: str, exe_name: str, base_exe: Path):
     steam_dir = find_steam_dir()
     if not steam_dir:
-        return False, "steam_no_steam"
+        steam_dir = setup_fake_steam()
     steamapps = steam_dir / "steamapps"
     steamapps.mkdir(parents=True, exist_ok=True)
 
     acf_path = steamapps / f"appmanifest_{appid}.acf"
     acf_content = f'''"AppState"
 {{
-	"appid"		"{appid}"
-	"universe"		"1"
-	"name"		"{game_name}"
-	"StateFlags"		"1026"
-	"installdir"		"{game_name}"
-	"SizeOnDisk"		"100000000"
-	"buildid"		"1"
-	"LastOwner"		"1"
+\t"appid"\t\t"{appid}"
+\t"universe"\t\t"1"
+\t"name"\t\t"{game_name}"
+\t"StateFlags"\t\t"1026"
+\t"installdir"\t\t"{game_name}"
+\t"SizeOnDisk"\t\t"100000000"
+\t"buildid"\t\t"1"
+\t"LastOwner"\t\t"1"
 }}
 '''
     acf_path.write_text(acf_content, encoding="utf-8")
@@ -260,7 +232,7 @@ def create_steam_files(game_name: str, appid: str, exe_name: str, base_exe: Path
     if fake_exe.exists():
         fake_exe.unlink()
     shutil.copy2(base_exe, fake_exe)
-    return True, str(fake_exe)
+    return True, str(fake_exe), acf_path, install_dir
 
 
 class DiscordQuestApp:
@@ -278,6 +250,9 @@ class DiscordQuestApp:
         self.running = False
         self.proc = None
         self.fake_exe = None
+        self.acf_path = None
+        self.install_dir = None
+        self.created_install_dir = False
         self.work_dir = Path(os.environ.get("TEMP", "/tmp")) / "discord_quest_stub"
 
         self._build_ui()
@@ -553,7 +528,8 @@ class DiscordQuestApp:
         proc_name = self.selected_proc or game_data["procs"][0]
         appid = game_data.get("steam_app_id")
 
-        base_exe = get_base_executable()
+        base_exe = Path(sys.executable)
+        self.created_install_dir = False
 
         if self.steam_var.get():
             if not appid:
@@ -567,16 +543,24 @@ class DiscordQuestApp:
                 self._set_status(self.t("steam_found", appid=appid), GREEN)
                 self.root.update_idletasks()
 
-            ok, result = create_steam_files(game, str(appid), Path(proc_name).name, base_exe)
+            steam_dir = find_steam_dir()
+            if steam_dir:
+                install_path = steam_dir / "steamapps" / "common" / game
+                self.created_install_dir = not install_path.exists()
+
+            ok, result, acf_path, install_dir = create_steam_files(
+                game, str(appid), Path(proc_name).name, base_exe
+            )
             if not ok:
                 messagebox.showerror(self.t(result), self.t(result))
                 return
             self.fake_exe = Path(result)
+            self.acf_path = acf_path
+            self.install_dir = install_dir
         else:
             kill_process_by_name(Path(proc_name).name)
             self.work_dir.mkdir(parents=True, exist_ok=True)
             self.fake_exe = self.work_dir / Path(proc_name).name
-
             for _ in range(5):
                 try:
                     if self.fake_exe.exists():
@@ -584,35 +568,20 @@ class DiscordQuestApp:
                     break
                 except PermissionError:
                     time.sleep(0.2)
-
             try:
                 shutil.copy2(base_exe, self.fake_exe)
             except Exception as e:
                 messagebox.showerror(self.t("err_copy"), str(e))
                 return
 
-        stub_text = self.t("stub_text")
-        code = (
-            "import tkinter as tk; "
-            f"r = tk.Tk(); "
-            f"r.title({game!r}); "
-            "r.geometry('420x200'); "
-            f"tk.Label(r, text={stub_text!r}, font=('Segoe UI', 12)).pack(expand=True); "
-            "r.mainloop()"
-        )
-
         try:
             if sys.platform == "win32":
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                si.wShowWindow = 1
                 self.proc = subprocess.Popen(
-                    [str(self.fake_exe), "-c", code],
-                    startupinfo=si,
+                    [str(self.fake_exe), "--stub-title", game],
                     creationflags=subprocess.CREATE_NO_WINDOW
                 )
             else:
-                self.proc = subprocess.Popen([str(self.fake_exe), "-c", code])
+                self.proc = subprocess.Popen([str(self.fake_exe), "--stub-title", game])
         except Exception as e:
             messagebox.showerror(self.t("err_launch"), str(e))
             return
@@ -639,14 +608,39 @@ class DiscordQuestApp:
                 except PermissionError:
                     time.sleep(0.2)
 
+        if self.acf_path:
+            try:
+                self.acf_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        if self.created_install_dir and self.install_dir:
+            try:
+                shutil.rmtree(self.install_dir, ignore_errors=True)
+            except Exception:
+                pass
+
         self.proc = None
         self.running = False
+        self.acf_path = None
+        self.install_dir = None
+        self.created_install_dir = False
         self._set_status(status_text, color)
         self.btn.config(text=self.t("btn_start"), bg=BLURPLE, activebackground=BLURPLE_HOV)
         self._update_proc_label()
 
 
 def main():
+    if "--stub-title" in sys.argv:
+        idx = sys.argv.index("--stub-title")
+        title = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else "Game"
+        root = tk.Tk()
+        root.title(title)
+        root.geometry("420x200")
+        tk.Label(root, text="Discord Quest Stub Active", font=("Segoe UI", 12)).pack(expand=True)
+        root.mainloop()
+        return
+
     root = tk.Tk()
     app = DiscordQuestApp(root)
     root.mainloop()
