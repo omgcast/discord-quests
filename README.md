@@ -1,2 +1,19 @@
-⚠️ Manual Process Stub / Educational Only
-This is NOT an auto-solver, token grabber, or API bypass. It does not automate quests, spoof requests, or touch Discord memory. The user manually selects a game, clicks START, and closes it manually. Intended to demonstrate how process detection / Rich Presence works.
+# Discord Quest Completer
+
+Manual process stub for Discord Quests.  
+**Not an auto-solver, not an API bypass, no token grabbing, no automation.** Everything is started and stopped manually by the user.
+
+![Preview](assets/preview.png)
+
+## Features
+- Live search across ~10k games from Discord Detectable API
+- Creates a visible window with the game title and original process name
+- No external Python dependencies (stdlib + tkinter only)
+- Works on Windows / Linux
+
+## Disclaimer
+Educational / manual-use project only. User manually selects the game, presses START, and closes it. Use at your own risk.
+
+## Run
+```bash
+python main.py
