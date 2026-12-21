@@ -10,7 +10,11 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
-BASE_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
+
 DB_FILE = BASE_DIR / "games_db.json"
 DETECTABLE_URL = "https://discord.com/api/v9/applications/detectable"
 
@@ -76,7 +80,7 @@ TEXTS = {
 def fetch_and_save_db():
     req = urllib.request.Request(
         DETECTABLE_URL,
-        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/2.2"}
+        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/2.3"}
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -110,17 +114,55 @@ def fetch_and_save_db():
 
 
 def get_base_executable() -> Path:
+    if not getattr(sys, "frozen", False):
+        if "python" in Path(sys.executable).name.lower():
+            if sys.platform == "win32":
+                for name in ("pythonw.exe", "python.exe"):
+                    candidate = Path(sys.executable).parent / name
+                    if candidate.exists():
+                        return candidate
+            return Path(sys.executable)
+
     if sys.platform == "win32":
         for name in ("pythonw.exe", "python.exe"):
-            candidate = Path(sys.executable).parent / name
-            if candidate.exists():
-                return candidate
-        for path in os.environ.get("PATH", "").split(os.pathsep):
-            p = Path(path) / "pythonw.exe"
-            if p.exists():
-                return p
+            found = shutil.which(name)
+            if found:
+                return Path(found)
+
+        base_exe = getattr(sys, "_base_executable", None)
+        if base_exe and Path(base_exe).exists():
+            p = Path(base_exe).parent
+            for name in ("pythonw.exe", "python.exe"):
+                cand = p / name
+                if cand.exists():
+                    return cand
+
+        try:
+            out = subprocess.check_output(
+                ["py", "-0p"], text=True, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW
+            )
+            for line in out.splitlines():
+                folder = Path(line.split()[-1])
+                for name in ("pythonw.exe", "python.exe"):
+                    cand = folder / name
+                    if cand.exists():
+                        return cand
+        except Exception:
+            pass
+
+        win_dir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+        for name in ("System32\\ping.exe", "System32\\notepad.exe"):
+            cand = win_dir / name
+            if cand.exists():
+                return cand
         raise FileNotFoundError("pythonw.exe / python.exe not found")
-    return Path(sys.executable)
+    else:
+        for name in ("python3", "python"):
+            found = shutil.which(name)
+            if found:
+                return Path(found)
+        return Path(sys.executable)
 
 
 def kill_process_by_name(proc_name: str):
@@ -145,7 +187,7 @@ class DiscordQuestApp:
         self.root.resizable(False, False)
         self.root.configure(bg=BG_MAIN)
 
-        self.lang = "en"  
+        self.lang = "en"
         self.games_db = {}
         self.search_index = []
         self.selected_proc = None
@@ -250,9 +292,8 @@ class DiscordQuestApp:
 
         if not self.games_db:
             self._set_status(self.t("loading"), TEXT_MUTED)
-        else:
-            if not self.running:
-                self._set_status(self.t("loaded", n=len(self.games_db)), GREEN)
+        elif not self.running:
+            self._set_status(self.t("loaded", n=len(self.games_db)), GREEN)
 
         self._update_proc_label()
 
