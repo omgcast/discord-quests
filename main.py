@@ -4,17 +4,16 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
-# ─── Пути ─────────────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).resolve().parent
 DB_FILE = BASE_DIR / "games_db.json"
 DETECTABLE_URL = "https://discord.com/api/v9/applications/detectable"
 
-# ─── Палитра Discord ──────────────────────────────────────────────────────────
 BG_MAIN      = "#313338"
 BG_INPUT     = "#1E1F22"
 BG_LIST      = "#2B2D31"
@@ -26,11 +25,58 @@ GREEN        = "#23A55A"
 TEXT_MAIN    = "#F2F3F5"
 TEXT_MUTED   = "#949BA4"
 
+TEXTS = {
+    "en": {
+        "title": "Discord Quest Completer",
+        "loading": "● Loading database...",
+        "downloading": "● Downloading database...",
+        "loaded": "● Database loaded: {n} games",
+        "db_error": "● DB error: {e}",
+        "search_label": "Game title (start typing)",
+        "proc_none": "Process: —",
+        "proc_info": "Process: {proc}",
+        "proc_pid": "Process: {proc}  |  PID {pid}",
+        "btn_start": "START",
+        "btn_stop": "STOP",
+        "active": "● Active: {game}",
+        "stopped": "● Stopped",
+        "warn_wait": "Wait",
+        "warn_wait_msg": "Database is still loading.",
+        "warn_notfound": "Not found",
+        "warn_notfound_msg": "Game not found.",
+        "err_copy": "Copy error",
+        "err_launch": "Launch error",
+        "stub_text": "Discord Quest Stub Active",
+    },
+    "ru": {
+        "title": "Discord Quest Completer",
+        "loading": "● Загрузка базы...",
+        "downloading": "● Скачивание базы...",
+        "loaded": "● База загружена: {n} игр",
+        "db_error": "● Ошибка базы: {e}",
+        "search_label": "Название игры (начни печатать)",
+        "proc_none": "Процесс: —",
+        "proc_info": "Процесс: {proc}",
+        "proc_pid": "Процесс: {proc}  |  PID {pid}",
+        "btn_start": "ЗАПУСТИТЬ",
+        "btn_stop": "ОСТАНОВИТЬ",
+        "active": "● Активно: {game}",
+        "stopped": "● Остановлено",
+        "warn_wait": "Подожди",
+        "warn_wait_msg": "База игр ещё не загружена.",
+        "warn_notfound": "Не найдено",
+        "warn_notfound_msg": "Игра не найдена.",
+        "err_copy": "Ошибка копирования",
+        "err_launch": "Ошибка запуска",
+        "stub_text": "Discord Quest Stub Active",
+    },
+}
+
 
 def fetch_and_save_db():
     req = urllib.request.Request(
         DETECTABLE_URL,
-        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/2.1"}
+        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/2.2"}
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -64,7 +110,6 @@ def fetch_and_save_db():
 
 
 def get_base_executable() -> Path:
-    """Возвращает pythonw.exe (без консольного окна) или python.exe."""
     if sys.platform == "win32":
         for name in ("pythonw.exe", "python.exe"):
             candidate = Path(sys.executable).parent / name
@@ -74,15 +119,12 @@ def get_base_executable() -> Path:
             p = Path(path) / "pythonw.exe"
             if p.exists():
                 return p
-        raise FileNotFoundError("Не найден pythonw.exe или python.exe")
-    else:
-        return Path(sys.executable)
+        raise FileNotFoundError("pythonw.exe / python.exe not found")
+    return Path(sys.executable)
 
 
 def kill_process_by_name(proc_name: str):
-    """Принудительно завершает все процессы с указанным именем (Windows)."""
     if sys.platform != "win32":
-        # На Linux можно использовать pkill, но в рамках задачи достаточно заглушки
         subprocess.run(["pkill", "-f", proc_name], stderr=subprocess.DEVNULL)
         return
     try:
@@ -99,34 +141,52 @@ def kill_process_by_name(proc_name: str):
 class DiscordQuestApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Discord Quest Completer")
-        self.root.geometry("460x360")
+        self.root.geometry("460x380")
         self.root.resizable(False, False)
         self.root.configure(bg=BG_MAIN)
 
+        self.lang = "en"  
         self.games_db = {}
         self.search_index = []
         self.selected_proc = None
+        self.selected_game = None
         self.running = False
         self.proc = None
         self.fake_exe = None
         self.work_dir = Path(os.environ.get("TEMP", "/tmp")) / "discord_quest_stub"
 
         self._build_ui()
+        self._apply_language()
         self._load_db_async()
 
+    def t(self, key, **kwargs):
+        val = TEXTS[self.lang][key]
+        return val.format(**kwargs) if kwargs else val
+
     def _build_ui(self):
-        self.status_var = tk.StringVar(value="● Загрузка базы...")
+        top = tk.Frame(self.root, bg=BG_MAIN)
+        top.pack(fill="x", padx=18, pady=(14, 8))
+
+        self.status_var = tk.StringVar()
         self.status_lbl = tk.Label(
-            self.root, textvariable=self.status_var,
+            top, textvariable=self.status_var,
             fg=TEXT_MUTED, bg=BG_MAIN, font=("Segoe UI", 9, "bold")
         )
-        self.status_lbl.pack(anchor="w", padx=18, pady=(14, 8))
+        self.status_lbl.pack(side="left")
 
-        tk.Label(
-            self.root, text="Название игры (начни печатать)",
-            fg=TEXT_MAIN, bg=BG_MAIN, font=("Segoe UI", 9)
-        ).pack(anchor="w", padx=18)
+        self.lang_btn = tk.Button(
+            top, text="EN", width=4,
+            bg=BG_LIST, fg=TEXT_MAIN, activebackground=BORDER,
+            activeforeground=TEXT_MAIN, relief="flat", bd=0,
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+            command=self._toggle_lang
+        )
+        self.lang_btn.pack(side="right")
+
+        self.search_lbl = tk.Label(
+            self.root, fg=TEXT_MAIN, bg=BG_MAIN, font=("Segoe UI", 9)
+        )
+        self.search_lbl.pack(anchor="w", padx=18)
 
         entry_wrap = tk.Frame(self.root, bg=BG_INPUT, highlightbackground=BORDER,
                               highlightcolor=BLURPLE, highlightthickness=1)
@@ -164,20 +224,44 @@ class DiscordQuestApp:
         self.listbox.bind("<Double-Button-1>", self._on_list_click)
         self.listbox.bind("<Return>", self._on_list_click)
 
-        self.proc_var = tk.StringVar(value="Процесс: —")
-        tk.Label(
+        self.proc_var = tk.StringVar()
+        self.proc_lbl = tk.Label(
             self.root, textvariable=self.proc_var,
             fg=TEXT_MUTED, bg=BG_MAIN, font=("Consolas", 9)
-        ).pack(anchor="w", padx=18, pady=(0, 10))
+        )
+        self.proc_lbl.pack(anchor="w", padx=18, pady=(0, 10))
 
         self.btn = tk.Button(
-            self.root, text="ЗАПУСТИТЬ",
-            bg=BLURPLE, fg="#FFFFFF", activebackground=BLURPLE_HOV,
-            activeforeground="#FFFFFF", relief="flat", bd=0,
-            font=("Segoe UI", 11, "bold"), cursor="hand2",
-            command=self.toggle_stub
+            self.root, bg=BLURPLE, fg="#FFFFFF",
+            activebackground=BLURPLE_HOV, activeforeground="#FFFFFF",
+            relief="flat", bd=0, font=("Segoe UI", 11, "bold"),
+            cursor="hand2", command=self.toggle_stub
         )
         self.btn.pack(fill="x", padx=18, pady=(0, 16), ipady=10)
+
+    def _toggle_lang(self):
+        self.lang = "ru" if self.lang == "en" else "en"
+        self._apply_language()
+
+    def _apply_language(self):
+        self.root.title(self.t("title"))
+        self.lang_btn.config(text=self.lang.upper())
+        self.search_lbl.config(text=self.t("search_label"))
+
+        if not self.games_db:
+            self._set_status(self.t("loading"), TEXT_MUTED)
+        else:
+            if not self.running:
+                self._set_status(self.t("loaded", n=len(self.games_db)), GREEN)
+
+        self._update_proc_label()
+
+        if self.running:
+            self.btn.config(text=self.t("btn_stop"), bg=RED, activebackground="#A1282C")
+            if self.selected_game:
+                self._set_status(self.t("active", game=self.selected_game), GREEN)
+        else:
+            self.btn.config(text=self.t("btn_start"), bg=BLURPLE, activebackground=BLURPLE_HOV)
 
     def _load_db_async(self):
         def worker():
@@ -186,12 +270,12 @@ class DiscordQuestApp:
                     with open(DB_FILE, "r", encoding="utf-8") as f:
                         games = json.load(f)
                 else:
-                    self.root.after(0, lambda: self._set_status("● Скачивание базы...", TEXT_MUTED))
+                    self.root.after(0, lambda: self._set_status(self.t("downloading"), TEXT_MUTED))
                     games = fetch_and_save_db()
 
                 self.root.after(0, lambda: self._apply_db(games))
             except Exception as e:
-                self.root.after(0, lambda: self._set_status(f"● Ошибка базы: {e}", RED))
+                self.root.after(0, lambda: self._set_status(self.t("db_error", e=e), RED))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -199,7 +283,9 @@ class DiscordQuestApp:
         self.games_db = games
         names = sorted(games.keys())
         self.search_index = [(n.lower(), n) for n in names]
-        self._set_status(f"● База загружена: {len(names)} игр", GREEN)
+        self._set_status(self.t("loaded", n=len(names)), GREEN)
+        if not self.running:
+            self._update_proc_label()
 
     def _set_status(self, text, color):
         self.status_var.set(text)
@@ -213,6 +299,7 @@ class DiscordQuestApp:
     def _update_suggestions(self):
         q = self.search_var.get().strip().lower()
         self.listbox.delete(0, "end")
+        self.selected_game = None
         self.selected_proc = None
 
         if not self.search_index:
@@ -244,20 +331,30 @@ class DiscordQuestApp:
             self.listbox.selection_set(0)
             self._update_proc_label(matches[0])
 
-    def _update_proc_label(self, game_name):
-        procs = self.games_db.get(game_name)
-        if procs:
+    def _update_proc_label(self, game_name=None):
+        if game_name is None:
+            if self.listbox.size() > 0:
+                sel = self.listbox.curselection()
+                game_name = self.listbox.get(sel[0]) if sel else self.listbox.get(0)
+            elif self.selected_game in self.games_db:
+                game_name = self.selected_game
+
+        if game_name and game_name in self.games_db:
+            self.selected_game = game_name
+            procs = self.games_db[game_name]
             self.selected_proc = procs[0]
-            self.proc_var.set(f"Процесс: {self.selected_proc}")
+            if self.running and self.proc:
+                self.proc_var.set(self.t("proc_pid", proc=self.selected_proc, pid=self.proc.pid))
+            else:
+                self.proc_var.set(self.t("proc_info", proc=self.selected_proc))
         else:
             self.selected_proc = None
-            self.proc_var.set("Процесс: —")
+            self.proc_var.set(self.t("proc_none"))
 
     def _on_list_select(self, _event=None):
         sel = self.listbox.curselection()
         if sel:
-            game = self.listbox.get(sel[0])
-            self._update_proc_label(game)
+            self._update_proc_label(self.listbox.get(sel[0]))
 
     def _focus_list(self, _event=None):
         if self.listbox.size() > 0:
@@ -269,8 +366,7 @@ class DiscordQuestApp:
     def _on_list_click(self, _event=None):
         sel = self.listbox.curselection()
         if sel:
-            game = self.listbox.get(sel[0])
-            self._select_game(game)
+            self._select_game(self.listbox.get(sel[0]))
 
     def _on_enter(self, _event=None):
         if self.listbox.size() > 0:
@@ -284,7 +380,7 @@ class DiscordQuestApp:
 
     def toggle_stub(self):
         if self.running:
-            self._stop_stub("● Остановлено", TEXT_MUTED)
+            self._stop_stub(self.t("stopped"), TEXT_MUTED)
         else:
             self._start_stub()
 
@@ -310,22 +406,20 @@ class DiscordQuestApp:
 
     def _start_stub(self):
         if not self.search_index:
-            messagebox.showwarning("Подожди", "База игр ещё не загружена.")
+            messagebox.showwarning(self.t("warn_wait"), self.t("warn_wait_msg"))
             return
 
         game = self._resolve_game()
         if not game:
-            messagebox.showwarning("Не найдено", "Игра не найдена.")
+            messagebox.showwarning(self.t("warn_notfound"), self.t("warn_notfound_msg"))
             return
 
         self.search_var.set(game)
         self._update_proc_label(game)
         proc_name = self.selected_proc or self.games_db[game][0]
 
-        # 1. Убиваем старый процесс с таким же именем, если он ещё висит
         kill_process_by_name(Path(proc_name).name)
 
-        # 2. Готовим временную папку и удаляем старый файл-пустышку
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.fake_exe = self.work_dir / Path(proc_name).name
 
@@ -337,31 +431,28 @@ class DiscordQuestApp:
             except PermissionError:
                 time.sleep(0.2)
 
-        # 3. Копируем интерпретатор Python под нужным именем процесса
         try:
             base_exe = get_base_executable()
             shutil.copy2(base_exe, self.fake_exe)
         except Exception as e:
-            messagebox.showerror("Ошибка копирования", str(e))
+            messagebox.showerror(self.t("err_copy"), str(e))
             return
 
-        # 4. Код, который откроет видимое окно с заголовком игры
+        stub_text = self.t("stub_text")
         code = (
             "import tkinter as tk; "
             f"r = tk.Tk(); "
             f"r.title({game!r}); "
             "r.geometry('420x200'); "
-            "tk.Label(r, text='Discord Quest Stub Active', font=('Segoe UI', 12)).pack(expand=True); "
+            f"tk.Label(r, text={stub_text!r}, font=('Segoe UI', 12)).pack(expand=True); "
             "r.mainloop()"
         )
 
-        # 5. Запускаем процесс с оригинальным именем
         try:
             if sys.platform == "win32":
-                # Запускаем без консольного окна, но с видимым окном tkinter
                 si = subprocess.STARTUPINFO()
                 si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                si.wShowWindow = 1  # SW_SHOWNORMAL
+                si.wShowWindow = 1
                 self.proc = subprocess.Popen(
                     [str(self.fake_exe), "-c", code],
                     startupinfo=si,
@@ -370,16 +461,15 @@ class DiscordQuestApp:
             else:
                 self.proc = subprocess.Popen([str(self.fake_exe), "-c", code])
         except Exception as e:
-            messagebox.showerror("Ошибка запуска", str(e))
+            messagebox.showerror(self.t("err_launch"), str(e))
             return
 
         self.running = True
-        self.proc_var.set(f"Процесс: {proc_name}  |  PID {self.proc.pid}")
-        self.btn.config(text="ОСТАНОВИТЬ", bg=RED, activebackground="#A1282C")
-        self._set_status(f"● Активно: {game}", GREEN)
+        self.proc_var.set(self.t("proc_pid", proc=proc_name, pid=self.proc.pid))
+        self.btn.config(text=self.t("btn_stop"), bg=RED, activebackground="#A1282C")
+        self._set_status(self.t("active", game=game), GREEN)
 
     def _stop_stub(self, status_text, color):
-        # Убиваем процесс по имени (надёжнее, чем terminate)
         if self.fake_exe:
             kill_process_by_name(self.fake_exe.name)
         elif self.proc and self.proc.poll() is None:
@@ -399,9 +489,8 @@ class DiscordQuestApp:
         self.proc = None
         self.running = False
         self._set_status(status_text, color)
-        self.btn.config(text="ЗАПУСТИТЬ", bg=BLURPLE, activebackground=BLURPLE_HOV)
-        if self.selected_proc:
-            self.proc_var.set(f"Процесс: {self.selected_proc}")
+        self.btn.config(text=self.t("btn_start"), bg=BLURPLE, activebackground=BLURPLE_HOV)
+        self._update_proc_label()
 
 
 def main():
