@@ -14,6 +14,10 @@ Manual process stub for Discord Quests.
 - No external Python dependencies (stdlib + tkinter only)
 - Works on Windows / Linux
 
+[**Release**]( https://github.com/omgcast/discord-quests/releases)
+
+
 ## Run
 ```bash
 python main.py
+```
