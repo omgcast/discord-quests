@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -69,6 +71,15 @@ TEXTS = {
         "steam_not_found": "Steam AppID not found for this game.\nTurn off Steam Mode to run directly.",
         "steam_found": "Steam AppID found: {appid}",
         "refresh_tip": "Update database from Discord",
+        "fun_btn": "FUN",
+        "fun_interval": "Interval (s):",
+        "fun_start": "START FUN",
+        "fun_stop": "STOP FUN",
+        "fun_next": "Next in {t:.1f}s",
+        "fun_count": "Switched: {n}",
+        "fun_active": "● FUN: {game}",
+        "fun_bad_interval": "Invalid interval",
+        "fun_bad_interval_msg": "Enter a number greater than 0 (e.g. 5).",
     },
     "ru": {
         "title": "Discord Quest Completer",
@@ -98,8 +109,26 @@ TEXTS = {
         "steam_not_found": "Steam AppID не найден для этой игры.\nВыключи Steam Mode для обычного запуска.",
         "steam_found": "Steam AppID найден: {appid}",
         "refresh_tip": "Обновить базу из Discord",
+        "fun_btn": "FUN",
+        "fun_interval": "Интервал (сек):",
+        "fun_start": "START FUN",
+        "fun_stop": "STOP FUN",
+        "fun_next": "Смена через {t:.1f}с",
+        "fun_count": "Сменено: {n}",
+        "fun_active": "● FUN: {game}",
+        "fun_bad_interval": "Неверный интервал",
+        "fun_bad_interval_msg": "Укажи число больше 0 (например 5).",
     },
 }
+
+FUN_COLORS = [
+    "#5865F2",  # blurple
+    "#EB459E",  # fuchsia
+    "#FEE75C",  # yellow
+    "#57F287",  # green
+    "#00B0F4",  # cyan
+    "#9B59B6",  # purple
+]
 
 
 def normalize_exe_path(raw: str) -> str:
@@ -394,6 +423,17 @@ class DiscordQuestApp:
         self.created_in_steam = False
         self.work_dir = Path(os.environ.get("TEMP", "/tmp")) / "discord_quest_stub"
 
+        # FUN mode state
+        self.fun_panel_open = False
+        self.fun_running = False
+        self.fun_interval = 5.0
+        self.fun_next_switch = 0.0
+        self.fun_switched_count = 0
+        self.fun_anim_phase = 0.0
+        self.fun_anim_after = None
+        self.fun_particles = []
+        self.fun_last_game = None
+
         self._configure_ttk_style()
         self._build_ui()
         self._apply_language()
@@ -462,6 +502,15 @@ class DiscordQuestApp:
             command=self._refresh_db_async
         )
         self.refresh_btn.pack(side="right", padx=(0, 6))
+
+        self.fun_btn = tk.Button(
+            top, text="FUN", width=5,
+            bg="#EB459E", fg="#FFFFFF", activebackground="#C2317F",
+            activeforeground="#FFFFFF", relief="flat", bd=0,
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+            command=self._toggle_fun_panel
+        )
+        self.fun_btn.pack(side="right", padx=(0, 6))
 
         self.search_lbl = tk.Label(
             self.root, fg=TEXT_MAIN, bg=BG_MAIN, font=("Segoe UI", 9)
@@ -536,6 +585,50 @@ class DiscordQuestApp:
         )
         self.steam_chk.pack(fill="x", padx=15, pady=(0, 10))
 
+        # Collapsible FUN mode panel
+        self.fun_panel = tk.Frame(
+            self.root, bg=BG_LIST, highlightbackground="#EB459E",
+            highlightthickness=1
+        )
+        fun_top = tk.Frame(self.fun_panel, bg=BG_LIST)
+        fun_top.pack(fill="x", padx=10, pady=(8, 6))
+
+        self.fun_interval_lbl = tk.Label(
+            fun_top, fg=TEXT_MAIN, bg=BG_LIST, font=("Segoe UI", 9)
+        )
+        self.fun_interval_lbl.pack(side="left")
+
+        self.fun_interval_var = tk.StringVar(value="5")
+        self.fun_interval_entry = tk.Entry(
+            fun_top, textvariable=self.fun_interval_var, width=5,
+            bg=BG_INPUT, fg=TEXT_MAIN, insertbackground=TEXT_MAIN,
+            relief="flat", bd=0, font=("Consolas", 10, "bold"),
+            justify="center", highlightbackground=BORDER, highlightthickness=1,
+            highlightcolor="#EB459E"
+        )
+        self.fun_interval_entry.pack(side="left", padx=(6, 10), ipady=3)
+
+        self.fun_count_var = tk.StringVar()
+        self.fun_count_lbl = tk.Label(
+            fun_top, textvariable=self.fun_count_var,
+            fg=TEXT_MUTED, bg=BG_LIST, font=("Segoe UI", 8)
+        )
+        self.fun_count_lbl.pack(side="left")
+
+        self.fun_toggle_btn = tk.Button(
+            fun_top, bg="#EB459E", fg="#FFFFFF",
+            activebackground="#C2317F", activeforeground="#FFFFFF",
+            relief="flat", bd=0, font=("Segoe UI", 9, "bold"),
+            cursor="hand2", padx=10, pady=3, command=self.toggle_fun
+        )
+        self.fun_toggle_btn.pack(side="right")
+
+        self.fun_canvas = tk.Canvas(
+            self.fun_panel, height=46, bg=BG_INPUT,
+            highlightthickness=0, bd=0
+        )
+        self.fun_canvas.pack(fill="x", padx=10, pady=(0, 8))
+
         self.btn = tk.Button(
             self.root, bg=BLURPLE, fg="#FFFFFF",
             activebackground=BLURPLE_HOV, activeforeground="#FFFFFF",
@@ -554,6 +647,13 @@ class DiscordQuestApp:
         self.search_lbl.config(text=self.t("search_label"))
         self.exe_lbl.config(text=self.t("exe_label"))
         self.steam_chk.config(text=self.t("steam_mode"))
+        self.fun_btn.config(text=self.t("fun_btn"))
+        self.fun_interval_lbl.config(text=self.t("fun_interval"))
+        self.fun_count_var.set(self.t("fun_count", n=self.fun_switched_count))
+        if self.fun_running:
+            self.fun_toggle_btn.config(text=self.t("fun_stop"), bg=RED, activebackground="#A1282C")
+        else:
+            self.fun_toggle_btn.config(text=self.t("fun_start"), bg="#EB459E", activebackground="#C2317F")
 
         if not self.games_db:
             self._set_status(self.t("loading"), TEXT_MUTED)
@@ -565,7 +665,8 @@ class DiscordQuestApp:
         if self.running:
             self.btn.config(text=self.t("btn_stop"), bg=RED, activebackground="#A1282C")
             if self.selected_game:
-                self._set_status(self.t("active", game=self.selected_game), GREEN)
+                key = "fun_active" if self.fun_running else "active"
+                self._set_status(self.t(key, game=self.selected_game), "#EB459E" if self.fun_running else GREEN)
         else:
             self.btn.config(text=self.t("btn_start"), bg=BLURPLE, activebackground=BLURPLE_HOV)
 
@@ -729,10 +830,207 @@ class DiscordQuestApp:
         self.entry.icursor("end")
 
     def toggle_stub(self):
-        if self.running:
+        if self.fun_running:
+            self._stop_fun()
+        elif self.running:
             self._stop_stub(self.t("stopped"), TEXT_MUTED)
         else:
             self._start_stub()
+
+    def _toggle_fun_panel(self):
+        if self.fun_panel_open:
+            if self.fun_running:
+                return
+            self.fun_panel.pack_forget()
+            self.root.geometry("480x470")
+            self.fun_panel_open = False
+        else:
+            self.fun_panel.pack(fill="x", padx=18, pady=(0, 10), before=self.btn)
+            self.root.geometry("480x575")
+            self.fun_panel_open = True
+            self._draw_fun_idle()
+
+    def _draw_fun_idle(self):
+        c = self.fun_canvas
+        c.update_idletasks()
+        w = max(c.winfo_width(), 420)
+        h = 46
+        c.delete("all")
+        c.create_text(
+            w / 2, h / 2,
+            text="READY FOR CHAOS  ✦",
+            fill=TEXT_MUTED, font=("Consolas", 9, "bold")
+        )
+
+    def _parse_fun_interval(self):
+        raw = self.fun_interval_var.get().strip().replace(",", ".")
+        try:
+            val = float(raw)
+        except ValueError:
+            return None
+        if val <= 0:
+            return None
+        return max(0.5, val)
+
+    def toggle_fun(self):
+        if self.fun_running:
+            self._stop_fun()
+        else:
+            self._start_fun()
+
+    def _start_fun(self):
+        if not self.games_db:
+            messagebox.showwarning(self.t("warn_wait"), self.t("warn_wait_msg"))
+            return
+        interval = self._parse_fun_interval()
+        if interval is None:
+            messagebox.showwarning(self.t("fun_bad_interval"), self.t("fun_bad_interval_msg"))
+            return
+
+        if not self.fun_panel_open:
+            self._toggle_fun_panel()
+
+        self.fun_interval = interval
+        self.fun_running = True
+        self.fun_switched_count = 0
+        self.fun_anim_phase = 0.0
+        self.fun_interval_entry.config(state="disabled")
+        self.fun_toggle_btn.config(text=self.t("fun_stop"), bg=RED, activebackground="#A1282C")
+        self.fun_count_var.set(self.t("fun_count", n=0))
+
+        # Seed lightweight sparkle particles
+        w = max(self.fun_canvas.winfo_width(), 420)
+        self.fun_particles = [
+            {
+                "x": random.uniform(0, w),
+                "y": random.uniform(4, 34),
+                "vx": random.uniform(-2.2, 2.2) or 1.2,
+                "vy": random.uniform(-0.8, 0.8),
+                "r": random.uniform(1.5, 3.2),
+                "color": random.choice(FUN_COLORS),
+            }
+            for _ in range(18)
+        ]
+
+        self._fun_switch_random_game()
+        self._fun_tick()
+
+    def _stop_fun(self):
+        self.fun_running = False
+        if self.fun_anim_after is not None:
+            try:
+                self.root.after_cancel(self.fun_anim_after)
+            except Exception:
+                pass
+            self.fun_anim_after = None
+
+        self.fun_interval_entry.config(state="normal")
+        self.fun_toggle_btn.config(text=self.t("fun_start"), bg="#EB459E", activebackground="#C2317F")
+        self.fun_panel.config(highlightbackground="#EB459E")
+        self._stop_stub(self.t("stopped"), TEXT_MUTED)
+        if self.fun_panel_open:
+            self._draw_fun_idle()
+
+    def _pick_random_game(self):
+        names = list(self.games_db.keys())
+        if not names:
+            return None
+        if len(names) > 1 and self.fun_last_game in names:
+            for _ in range(5):
+                pick = random.choice(names)
+                if pick != self.fun_last_game:
+                    return pick
+        return random.choice(names)
+
+    def _fun_switch_random_game(self):
+        if self.running:
+            kill_process(self.proc)
+            self._cleanup_files()
+            self.proc = None
+            self.fake_exe = None
+            self.running = False
+
+        game = self._pick_random_game()
+        if not game:
+            return
+
+        self.fun_last_game = game
+        self.search_var.set(game)
+        self._update_suggestions(keep_query=True)
+        self._update_proc_label(game)
+
+        ok = self._start_stub(game_override=game, silent=True)
+        if ok:
+            self.fun_switched_count += 1
+            self.fun_count_var.set(self.t("fun_count", n=self.fun_switched_count))
+            self._set_status(self.t("fun_active", game=game), "#EB459E")
+        self.fun_next_switch = time.monotonic() + self.fun_interval
+
+    def _fun_tick(self):
+        if not self.fun_running:
+            return
+
+        now = time.monotonic()
+        remaining = self.fun_next_switch - now
+        if remaining <= 0:
+            self._fun_switch_random_game()
+            remaining = self.fun_interval
+
+        self._draw_fun_animation(max(0.0, remaining))
+        self.fun_anim_after = self.root.after(50, self._fun_tick)
+
+    def _draw_fun_animation(self, remaining: float):
+        c = self.fun_canvas
+        w = max(c.winfo_width(), 420)
+        h = 46
+        c.delete("all")
+
+        self.fun_anim_phase += 0.25
+        phase = self.fun_anim_phase
+
+        # Color-cycling panel border
+        border_color = FUN_COLORS[int(phase * 0.8) % len(FUN_COLORS)]
+        self.fun_panel.config(highlightbackground=border_color)
+        if self.running and self.fun_running:
+            self.status_lbl.config(fg=border_color)
+
+        # Equalizer / party bars background
+        bar_count = 20
+        bar_w = w / bar_count
+        for i in range(bar_count):
+            wave = (math.sin(phase + i * 0.55) + 1.0) * 0.5
+            wave2 = (math.cos(phase * 1.4 - i * 0.35) + 1.0) * 0.5
+            bar_h = 6 + (wave * 0.65 + wave2 * 0.35) * (h - 14)
+            color = FUN_COLORS[(i + int(phase * 0.6)) % len(FUN_COLORS)]
+            x0 = i * bar_w + 2
+            x1 = (i + 1) * bar_w - 2
+            c.create_rectangle(x0, h - 6 - bar_h, x1, h - 6, fill=color, outline="")
+
+        # Floating sparkle dots
+        for p in self.fun_particles:
+            p["x"] += p["vx"]
+            p["y"] += p["vy"]
+            if p["x"] < 0 or p["x"] > w:
+                p["vx"] *= -1
+            if p["y"] < 2 or p["y"] > h - 10:
+                p["vy"] *= -1
+            r = p["r"]
+            c.create_oval(
+                p["x"] - r, p["y"] - r, p["x"] + r, p["y"] + r,
+                fill="#FFFFFF", outline=""
+            )
+
+        # Countdown progress bar at bottom
+        ratio = max(0.0, min(1.0, remaining / max(self.fun_interval, 0.1)))
+        c.create_rectangle(0, h - 5, w, h, fill=BG_MAIN, outline="")
+        c.create_rectangle(0, h - 5, w * ratio, h, fill=border_color, outline="")
+
+        # Dark pill behind countdown text for readability
+        label = self.t("fun_next", t=remaining)
+        pw, ph = 148, 22
+        cx, cy = w / 2, (h - 5) / 2
+        c.create_rectangle(cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2, fill=BG_INPUT, outline=border_color, width=1)
+        c.create_text(cx, cy, text=label, fill=TEXT_MAIN, font=("Consolas", 9, "bold"))
 
     def _resolve_game(self):
         text = self.search_var.get().strip()
@@ -754,28 +1052,32 @@ class DiscordQuestApp:
                 return g_orig
         return None
 
-    def _start_stub(self):
+    def _start_stub(self, game_override=None, silent=False):
         if not self.search_index:
-            messagebox.showwarning(self.t("warn_wait"), self.t("warn_wait_msg"))
-            return
+            if not silent:
+                messagebox.showwarning(self.t("warn_wait"), self.t("warn_wait_msg"))
+            return False
 
-        game = self._resolve_game()
+        game = game_override or self._resolve_game()
         if not game:
-            messagebox.showwarning(self.t("warn_notfound"), self.t("warn_notfound_msg"))
-            return
+            if not silent:
+                messagebox.showwarning(self.t("warn_notfound"), self.t("warn_notfound_msg"))
+            return False
 
         self.search_var.set(game)
         self._update_proc_label(game)
         game_data = self.games_db[game]
         rel_proc = self.selected_proc or (game_data.get("procs") or [None])[0]
         if not rel_proc:
-            messagebox.showwarning(self.t("warn_notfound"), self.t("warn_notfound_msg"))
-            return
+            if not silent:
+                messagebox.showwarning(self.t("warn_notfound"), self.t("warn_notfound_msg"))
+            return False
 
         parts = exe_rel_parts(rel_proc)
         if not parts:
-            messagebox.showerror(self.t("err_launch"), f"Invalid executable path: {rel_proc}")
-            return
+            if not silent:
+                messagebox.showerror(self.t("err_launch"), f"Invalid executable path: {rel_proc}")
+            return False
 
         appid = game_data.get("steam_app_id")
         base_exe = Path(sys.executable)
@@ -785,25 +1087,31 @@ class DiscordQuestApp:
         self.acf_path = None
         self.install_dir = None
 
-        if self.steam_var.get():
-            if not appid:
+        use_steam = self.steam_var.get()
+        if use_steam and not appid:
+            if silent:
+                # In FUN mode skip slow Steam Store lookup and launch directly.
+                use_steam = False
+            else:
                 self._set_status(self.t("steam_searching", game=game), TEXT_MUTED)
                 self.root.update_idletasks()
                 appid = find_steam_appid(game)
                 if not appid:
                     self._set_status(self.t("loaded", n=len(self.games_db)), GREEN)
                     messagebox.showwarning(self.t("title"), self.t("steam_not_found"))
-                    return
+                    return False
                 self.games_db[game]["steam_app_id"] = str(appid)
                 self._set_status(self.t("steam_found", appid=appid), GREEN)
                 self.root.update_idletasks()
 
+        if use_steam:
             ok, result, acf_path, install_dir, created_acf, created_dir = create_steam_files(
                 game, str(appid), rel_proc, base_exe
             )
             if not ok:
-                messagebox.showerror(self.t("err_steam"), result)
-                return
+                if not silent:
+                    messagebox.showerror(self.t("err_steam"), result)
+                return False
             self.fake_exe = Path(result)
             self.acf_path = acf_path
             self.install_dir = install_dir
@@ -823,8 +1131,9 @@ class DiscordQuestApp:
                         time.sleep(0.2)
                 shutil.copy2(base_exe, self.fake_exe)
             except Exception as e:
-                messagebox.showerror(self.t("err_copy"), str(e))
-                return
+                if not silent:
+                    messagebox.showerror(self.t("err_copy"), str(e))
+                return False
 
         try:
             if getattr(sys, "frozen", False):
@@ -837,17 +1146,20 @@ class DiscordQuestApp:
                 self.proc = subprocess.Popen(args)
         except Exception as e:
             self._cleanup_files()
-            messagebox.showerror(self.t("err_launch"), str(e))
-            return
+            if not silent:
+                messagebox.showerror(self.t("err_launch"), str(e))
+            return False
 
         self.running = True
         self.proc_var.set(self.t("proc_pid", proc=rel_proc, pid=self.proc.pid))
         self.btn.config(text=self.t("btn_stop"), bg=RED, activebackground="#A1282C")
-        self._set_status(self.t("active", game=game), GREEN)
-        self.root.after(1000, self._check_proc)
+        if not self.fun_running:
+            self._set_status(self.t("active", game=game), GREEN)
+            self.root.after(1000, self._check_proc)
+        return True
 
     def _check_proc(self):
-        if not self.running:
+        if not self.running or self.fun_running:
             return
         if self.proc and self.proc.poll() is not None:
             self._stop_stub(self.t("stopped"), TEXT_MUTED)
@@ -896,6 +1208,12 @@ class DiscordQuestApp:
         self._update_proc_label()
 
     def _on_close(self):
+        self.fun_running = False
+        if self.fun_anim_after is not None:
+            try:
+                self.root.after_cancel(self.fun_anim_after)
+            except Exception:
+                pass
         if self.running:
             kill_process(self.proc)
             self._cleanup_files()
