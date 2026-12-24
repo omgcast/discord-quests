@@ -4,6 +4,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -23,6 +24,10 @@ DB_FILE = BASE_DIR / "games_db.json"
 DB_VERSION = 2
 DETECTABLE_URL = "https://discord.com/api/v9/applications/detectable"
 STEAM_SEARCH_URL = "https://store.steampowered.com/api/storesearch/?cc=us&l=en&term="
+
+STUB_ROOT_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "DiscordQuestStub"
+STUB_TEMP_DIR = STUB_ROOT_DIR / "stub_temp"
+MEI_SHARED_DIR = STUB_ROOT_DIR / "mei_shared"
 
 BG_MAIN      = "#313338"
 BG_INPUT     = "#1E1F22"
@@ -122,17 +127,85 @@ TEXTS = {
 }
 
 FUN_COLORS = [
-    "#5865F2",  # blurple
-    "#EB459E",  # fuchsia
-    "#FEE75C",  # yellow
-    "#57F287",  # green
-    "#00B0F4",  # cyan
-    "#9B59B6",  # purple
+    "#5865F2",
+    "#EB459E",
+    "#FEE75C",
+    "#57F287",
+    "#00B0F4",
+    "#9B59B6",
 ]
 
 
+def _handle_remove_readonly(func, path, _exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except Exception:
+        pass
+
+
+def force_delete_dir(target: Path, retries: int = 5):
+    if not target or not target.exists():
+        return
+    for _ in range(retries):
+        try:
+            shutil.rmtree(target, onerror=_handle_remove_readonly)
+        except Exception:
+            pass
+        if not target.exists():
+            return
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["cmd", "/c", "rmdir", "/s", "/q", str(target)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except Exception:
+                pass
+        if not target.exists():
+            return
+        time.sleep(0.25)
+
+
+def cleanup_stub_temp(include_mei_shared: bool = False):
+    force_delete_dir(STUB_TEMP_DIR)
+    if include_mei_shared:
+        force_delete_dir(MEI_SHARED_DIR)
+
+
+def _cleanup_stale_mei_dirs():
+    temp_root = Path(os.environ.get("TEMP", "/tmp"))
+    if temp_root.exists():
+        current_mei = Path(getattr(sys, "_MEIPASS", "")).resolve() if getattr(sys, "_MEIPASS", None) else None
+        try:
+            for entry in temp_root.iterdir():
+                if not entry.is_dir() or not entry.name.startswith("_MEI"):
+                    continue
+                try:
+                    if current_mei and entry.resolve() == current_mei:
+                        continue
+                    force_delete_dir(entry, retries=2)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    if STUB_TEMP_DIR.exists():
+        force_delete_dir(STUB_TEMP_DIR, retries=2)
+
+
+def _build_child_env_without_mei_spam() -> dict:
+    env = os.environ.copy()
+    MEI_SHARED_DIR.mkdir(parents=True, exist_ok=True)
+    STUB_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "0"
+    env["TEMP"] = str(STUB_TEMP_DIR)
+    env["TMP"] = str(STUB_TEMP_DIR)
+    return env
+
+
 def normalize_exe_path(raw: str) -> str:
-    """Normalize a Discord detectable executable path while preserving subfolders."""
     if not raw:
         return ""
     cleaned = raw.strip().lstrip(">").replace("\\", "/")
@@ -228,14 +301,12 @@ def fetch_and_save_db() -> dict:
 
 
 def load_local_db():
-    """Returns (games_dict, is_current_version)."""
     if not DB_FILE.exists():
         return None, False
     with open(DB_FILE, "r", encoding="utf-8") as f:
         raw = json.load(f)
     if isinstance(raw, dict) and raw.get("version") == DB_VERSION and isinstance(raw.get("games"), dict):
         return raw["games"], True
-    # Legacy v1 format stored basenames only without folder paths or Steam SKUs.
     if isinstance(raw, dict) and raw:
         return raw, False
     return None, False
@@ -344,7 +415,6 @@ def _cleanup_empty_parents(start_dir: Path, stop_at: Path):
 
 
 def create_steam_files(game_name: str, appid: str, rel_exe_path: str, base_exe: Path):
-    """Place stub exe at steamapps/common/<rel_exe_path> so Discord suffix-matching succeeds."""
     parts = exe_rel_parts(rel_exe_path)
     if not parts:
         return False, "Invalid executable path", None, None, False, False
@@ -423,7 +493,6 @@ class DiscordQuestApp:
         self.created_in_steam = False
         self.work_dir = Path(os.environ.get("TEMP", "/tmp")) / "discord_quest_stub"
 
-        # FUN mode state
         self.fun_panel_open = False
         self.fun_running = False
         self.fun_interval = 5.0
@@ -438,6 +507,7 @@ class DiscordQuestApp:
         self._build_ui()
         self._apply_language()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        threading.Thread(target=_cleanup_stale_mei_dirs, daemon=True).start()
         self._load_db_async()
 
     def _configure_ttk_style(self):
@@ -585,7 +655,6 @@ class DiscordQuestApp:
         )
         self.steam_chk.pack(fill="x", padx=15, pady=(0, 10))
 
-        # Collapsible FUN mode panel
         self.fun_panel = tk.Frame(
             self.root, bg=BG_LIST, highlightbackground="#EB459E",
             highlightthickness=1
@@ -677,11 +746,8 @@ class DiscordQuestApp:
                 if games and is_current:
                     self.root.after(0, lambda: self._apply_db(games))
                     return
-
-                # Show legacy DB immediately if present while upgrading in background.
                 if games:
                     self.root.after(0, lambda: self._apply_db(games))
-
                 self.root.after(0, lambda: self._set_status(self.t("downloading"), TEXT_MUTED))
                 fresh = fetch_and_save_db()
                 self.root.after(0, lambda: self._apply_db(fresh))
@@ -898,7 +964,6 @@ class DiscordQuestApp:
         self.fun_toggle_btn.config(text=self.t("fun_stop"), bg=RED, activebackground="#A1282C")
         self.fun_count_var.set(self.t("fun_count", n=0))
 
-        # Seed lightweight sparkle particles
         w = max(self.fun_canvas.winfo_width(), 420)
         self.fun_particles = [
             {
@@ -945,7 +1010,7 @@ class DiscordQuestApp:
     def _fun_switch_random_game(self):
         if self.running:
             kill_process(self.proc)
-            self._cleanup_files()
+            self._cleanup_files(wipe_temp=False)
             self.proc = None
             self.fake_exe = None
             self.running = False
@@ -988,13 +1053,11 @@ class DiscordQuestApp:
         self.fun_anim_phase += 0.25
         phase = self.fun_anim_phase
 
-        # Color-cycling panel border
         border_color = FUN_COLORS[int(phase * 0.8) % len(FUN_COLORS)]
         self.fun_panel.config(highlightbackground=border_color)
         if self.running and self.fun_running:
             self.status_lbl.config(fg=border_color)
 
-        # Equalizer / party bars background
         bar_count = 20
         bar_w = w / bar_count
         for i in range(bar_count):
@@ -1006,7 +1069,6 @@ class DiscordQuestApp:
             x1 = (i + 1) * bar_w - 2
             c.create_rectangle(x0, h - 6 - bar_h, x1, h - 6, fill=color, outline="")
 
-        # Floating sparkle dots
         for p in self.fun_particles:
             p["x"] += p["vx"]
             p["y"] += p["vy"]
@@ -1020,12 +1082,10 @@ class DiscordQuestApp:
                 fill="#FFFFFF", outline=""
             )
 
-        # Countdown progress bar at bottom
         ratio = max(0.0, min(1.0, remaining / max(self.fun_interval, 0.1)))
         c.create_rectangle(0, h - 5, w, h, fill=BG_MAIN, outline="")
         c.create_rectangle(0, h - 5, w * ratio, h, fill=border_color, outline="")
 
-        # Dark pill behind countdown text for readability
         label = self.t("fun_next", t=remaining)
         pw, ph = 148, 22
         cx, cy = w / 2, (h - 5) / 2
@@ -1090,7 +1150,6 @@ class DiscordQuestApp:
         use_steam = self.steam_var.get()
         if use_steam and not appid:
             if silent:
-                # In FUN mode skip slow Steam Store lookup and launch directly.
                 use_steam = False
             else:
                 self._set_status(self.t("steam_searching", game=game), TEXT_MUTED)
@@ -1140,12 +1199,13 @@ class DiscordQuestApp:
                 args = [str(self.fake_exe), "--stub-title", game, "--stub-proc", rel_proc]
             else:
                 args = [str(self.fake_exe), str(Path(__file__).resolve()), "--stub-title", game, "--stub-proc", rel_proc]
+            child_env = _build_child_env_without_mei_spam() if getattr(sys, "frozen", False) else None
             if sys.platform == "win32":
-                self.proc = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
+                self.proc = subprocess.Popen(args, env=child_env, creationflags=subprocess.CREATE_NO_WINDOW)
             else:
-                self.proc = subprocess.Popen(args)
+                self.proc = subprocess.Popen(args, env=child_env)
         except Exception as e:
-            self._cleanup_files()
+            self._cleanup_files(wipe_temp=True)
             if not silent:
                 messagebox.showerror(self.t("err_launch"), str(e))
             return False
@@ -1166,7 +1226,7 @@ class DiscordQuestApp:
             return
         self.root.after(1000, self._check_proc)
 
-    def _cleanup_files(self):
+    def _cleanup_files(self, wipe_temp: bool = True):
         if self.fake_exe:
             for _ in range(5):
                 try:
@@ -1186,14 +1246,14 @@ class DiscordQuestApp:
                 pass
 
         if self.created_install_dir and self.install_dir:
-            try:
-                shutil.rmtree(self.install_dir, ignore_errors=True)
-            except Exception:
-                pass
+            force_delete_dir(self.install_dir)
+
+        if wipe_temp:
+            cleanup_stub_temp(include_mei_shared=False)
 
     def _stop_stub(self, status_text, color):
         kill_process(self.proc)
-        self._cleanup_files()
+        self._cleanup_files(wipe_temp=True)
 
         self.proc = None
         self.fake_exe = None
@@ -1216,7 +1276,8 @@ class DiscordQuestApp:
                 pass
         if self.running:
             kill_process(self.proc)
-            self._cleanup_files()
+            self._cleanup_files(wipe_temp=False)
+        cleanup_stub_temp(include_mei_shared=True)
         self.root.destroy()
 
 
