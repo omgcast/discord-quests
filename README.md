@@ -29,4 +29,3 @@ A Python (`tkinter`) GUI utility for emulating game launches from Discord's dete
 python main.py
 ```
 
-[**Release**]( https://github.com/omgcast/discord-quests/releases)
