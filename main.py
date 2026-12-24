@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
@@ -17,6 +18,7 @@ else:
     BASE_DIR = Path(__file__).resolve().parent
 
 DB_FILE = BASE_DIR / "games_db.json"
+DB_VERSION = 2
 DETECTABLE_URL = "https://discord.com/api/v9/applications/detectable"
 STEAM_SEARCH_URL = "https://store.steampowered.com/api/storesearch/?cc=us&l=en&term="
 
@@ -31,14 +33,22 @@ GREEN        = "#23A55A"
 TEXT_MAIN    = "#F2F3F5"
 TEXT_MUTED   = "#949BA4"
 
+REGIONAL_MARKERS = (
+    "taiwan", "china", "korea", "garena", "tencent",
+    "_tw", "_cn", "_kr", "_kg", " tw/", " cn/", " kr/",
+)
+
+INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*]+')
+
 TEXTS = {
     "en": {
         "title": "Discord Quest Completer",
         "loading": "● Loading database...",
-        "downloading": "● Downloading database...",
+        "downloading": "● Updating database from Discord...",
         "loaded": "● Database loaded: {n} games",
         "db_error": "● DB error: {e}",
         "search_label": "Game title (start typing)",
+        "exe_label": "Executable path (relative to folder)",
         "proc_none": "Process: —",
         "proc_info": "Process: {proc}",
         "proc_pid": "Process: {proc}  |  PID {pid}",
@@ -52,19 +62,22 @@ TEXTS = {
         "warn_notfound_msg": "Game not found.",
         "err_copy": "Copy error",
         "err_launch": "Launch error",
+        "err_steam": "Steam setup error",
         "stub_text": "Discord Quest Stub Active",
-        "steam_no_steam": "Steam not found",
+        "steam_mode": "Steam Mode (create steamapps folder & manifest)",
         "steam_searching": "Searching Steam AppID for {game}...",
-        "steam_not_found": "Steam AppID not found for this game",
+        "steam_not_found": "Steam AppID not found for this game.\nTurn off Steam Mode to run directly.",
         "steam_found": "Steam AppID found: {appid}",
+        "refresh_tip": "Update database from Discord",
     },
     "ru": {
         "title": "Discord Quest Completer",
         "loading": "● Загрузка базы...",
-        "downloading": "● Скачивание базы...",
+        "downloading": "● Обновление базы из Discord...",
         "loaded": "● База загружена: {n} игр",
         "db_error": "● Ошибка базы: {e}",
         "search_label": "Название игры (начни печатать)",
+        "exe_label": "Путь к exe (как ожидает Discord)",
         "proc_none": "Процесс: —",
         "proc_info": "Процесс: {proc}",
         "proc_pid": "Процесс: {proc}  |  PID {pid}",
@@ -78,19 +91,65 @@ TEXTS = {
         "warn_notfound_msg": "Игра не найдена.",
         "err_copy": "Ошибка копирования",
         "err_launch": "Ошибка запуска",
+        "err_steam": "Ошибка Steam-режима",
         "stub_text": "Discord Quest Stub Active",
-        "steam_no_steam": "Steam не найден",
+        "steam_mode": "Steam Mode (создать папку и manifest в steamapps)",
         "steam_searching": "Поиск Steam AppID для {game}...",
-        "steam_not_found": "Steam AppID не найден для этой игры",
+        "steam_not_found": "Steam AppID не найден для этой игры.\nВыключи Steam Mode для обычного запуска.",
         "steam_found": "Steam AppID найден: {appid}",
+        "refresh_tip": "Обновить базу из Discord",
     },
 }
 
 
-def fetch_and_save_db():
+def normalize_exe_path(raw: str) -> str:
+    """Normalize a Discord detectable executable path while preserving subfolders."""
+    if not raw:
+        return ""
+    cleaned = raw.strip().lstrip(">").replace("\\", "/")
+    parts = [p for p in cleaned.split("/") if p and p not in (".", "..")]
+    return "/".join(parts)
+
+
+def exe_rel_parts(rel_path: str) -> list[str]:
+    norm = normalize_exe_path(rel_path)
+    if not norm:
+        return []
+    return norm.split("/")
+
+
+def sanitize_folder_name(name: str) -> str:
+    cleaned = INVALID_WIN_CHARS.sub("_", name).strip(" .")
+    return cleaned or "Game"
+
+
+def _exe_sort_key(entry: tuple[str, bool]):
+    path, is_launcher = entry
+    low = path.lower()
+    is_ascii = all(ord(c) < 128 for c in path)
+    is_regional = any(marker in low for marker in REGIONAL_MARKERS)
+    return (
+        1 if is_launcher else 0,
+        0 if is_ascii else 1,
+        1 if is_regional else 0,
+        len(path),
+        low,
+    )
+
+
+def _extract_steam_app_id(app: dict):
+    skus = app.get("third_party_skus") or []
+    for sku in skus:
+        if isinstance(sku, dict) and sku.get("distributor") == "steam" and sku.get("id"):
+            return str(sku["id"])
+    fallback = app.get("steam_app_id") or app.get("steam_appid")
+    return str(fallback) if fallback else None
+
+
+def fetch_and_save_db() -> dict:
     req = urllib.request.Request(
         DETECTABLE_URL,
-        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/6.0"}
+        headers={"User-Agent": "Mozilla/5.0 DiscordQuestStub/7.0"}
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -104,26 +163,53 @@ def fetch_and_save_db():
         if not name or not execs:
             continue
 
-        matched, fallback = [], []
+        matched_game, matched_launcher = {}, {}
+        fallback_game, fallback_launcher = {}, {}
+
         for exe in execs:
             if not isinstance(exe, dict) or not exe.get("name"):
                 continue
-            exe_name = Path(exe["name"]).name
-            if exe.get("os") == preferred_os:
-                matched.append(exe_name)
+            rel_path = normalize_exe_path(exe["name"])
+            if not rel_path:
+                continue
+            is_launcher = bool(exe.get("is_launcher", False))
+            os_name = exe.get("os")
+
+            if os_name == preferred_os:
+                target = matched_launcher if is_launcher else matched_game
             else:
-                fallback.append(exe_name)
+                target = fallback_launcher if is_launcher else fallback_game
 
-        procs = sorted(set(matched or fallback))
-        if procs:
-            games[name] = {
-                "procs": procs,
-                "steam_app_id": app.get("steam_app_id") or app.get("steam_appid")
-            }
+            target[rel_path.lower()] = (rel_path, is_launcher)
 
+        chosen = matched_game or matched_launcher or fallback_game or fallback_launcher
+        if not chosen:
+            continue
+
+        procs = [p for p, _ in sorted(chosen.values(), key=_exe_sort_key)]
+        games[name] = {
+            "procs": procs,
+            "steam_app_id": _extract_steam_app_id(app),
+        }
+
+    payload = {"version": DB_VERSION, "games": games}
     with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(games, f, ensure_ascii=False)
+        json.dump(payload, f, ensure_ascii=False)
     return games
+
+
+def load_local_db():
+    """Returns (games_dict, is_current_version)."""
+    if not DB_FILE.exists():
+        return None, False
+    with open(DB_FILE, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    if isinstance(raw, dict) and raw.get("version") == DB_VERSION and isinstance(raw.get("games"), dict):
+        return raw["games"], True
+    # Legacy v1 format stored basenames only without folder paths or Steam SKUs.
+    if isinstance(raw, dict) and raw:
+        return raw, False
+    return None, False
 
 
 def find_steam_appid(game_name: str):
@@ -149,19 +235,31 @@ def find_steam_appid(game_name: str):
     return str(items[0].get("id"))
 
 
-def kill_process_by_name(proc_name: str):
-    if sys.platform != "win32":
-        subprocess.run(["pkill", "-f", proc_name], stderr=subprocess.DEVNULL)
+def kill_process(proc):
+    if proc is None:
         return
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/f", "/pid", str(proc.pid), "/t"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            proc.wait(timeout=3)
+            return
+        except Exception:
+            pass
     try:
-        subprocess.run(
-            ["taskkill", "/f", "/im", proc_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW
-        )
+        proc.terminate()
+        proc.wait(timeout=3)
     except Exception:
-        pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 def find_steam_dir():
@@ -202,62 +300,135 @@ def setup_fake_steam():
     return base
 
 
-def create_steam_files(game_name: str, appid: str, exe_name: str, base_exe: Path):
-    steam_dir = find_steam_dir()
-    if not steam_dir:
-        steam_dir = setup_fake_steam()
-    steamapps = steam_dir / "steamapps"
-    steamapps.mkdir(parents=True, exist_ok=True)
+def _cleanup_empty_parents(start_dir: Path, stop_at: Path):
+    try:
+        stop_resolved = stop_at.resolve()
+        cur = start_dir.resolve()
+        while cur != stop_resolved and stop_resolved in cur.parents:
+            if cur.exists() and not any(cur.iterdir()):
+                cur.rmdir()
+                cur = cur.parent
+            else:
+                break
+    except Exception:
+        pass
 
-    acf_path = steamapps / f"appmanifest_{appid}.acf"
-    acf_content = f'''"AppState"
+
+def create_steam_files(game_name: str, appid: str, rel_exe_path: str, base_exe: Path):
+    """Place stub exe at steamapps/common/<rel_exe_path> so Discord suffix-matching succeeds."""
+    parts = exe_rel_parts(rel_exe_path)
+    if not parts:
+        return False, "Invalid executable path", None, None, False, False
+
+    try:
+        steam_dir = find_steam_dir()
+        if not steam_dir:
+            steam_dir = setup_fake_steam()
+        steamapps = steam_dir / "steamapps"
+        common_dir = steamapps / "common"
+        common_dir.mkdir(parents=True, exist_ok=True)
+
+        if len(parts) > 1:
+            install_dir_name = parts[0]
+            install_dir = common_dir / install_dir_name
+            fake_exe = common_dir.joinpath(*parts)
+        else:
+            install_dir_name = sanitize_folder_name(game_name)
+            install_dir = common_dir / install_dir_name
+            fake_exe = install_dir / parts[0]
+
+        created_install_dir = not install_dir.exists()
+        fake_exe.parent.mkdir(parents=True, exist_ok=True)
+
+        acf_path = steamapps / f"appmanifest_{appid}.acf"
+        created_acf = False
+        if not acf_path.exists():
+            acf_content = f'''"AppState"
 {{
 \t"appid"\t\t"{appid}"
 \t"universe"\t\t"1"
 \t"name"\t\t"{game_name}"
 \t"StateFlags"\t\t"1026"
-\t"installdir"\t\t"{game_name}"
+\t"installdir"\t\t"{install_dir_name}"
 \t"SizeOnDisk"\t\t"100000000"
 \t"buildid"\t\t"1"
 \t"LastOwner"\t\t"1"
 }}
 '''
-    acf_path.write_text(acf_content, encoding="utf-8")
+            acf_path.write_text(acf_content, encoding="utf-8")
+            created_acf = True
 
-    install_dir = steamapps / "common" / game_name
-    win64_dir = install_dir / "bin" / "win64"
-    win64_dir.mkdir(parents=True, exist_ok=True)
+        for _ in range(5):
+            try:
+                if fake_exe.exists():
+                    fake_exe.unlink()
+                break
+            except PermissionError:
+                time.sleep(0.2)
 
-    fake_exe = win64_dir / exe_name
-    if fake_exe.exists():
-        fake_exe.unlink()
-    shutil.copy2(base_exe, fake_exe)
-    return True, str(fake_exe), acf_path, install_dir
+        shutil.copy2(base_exe, fake_exe)
+        return True, str(fake_exe), acf_path, install_dir, created_acf, created_install_dir
+    except Exception as e:
+        return False, str(e), None, None, False, False
 
 
 class DiscordQuestApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.geometry("460x420")
+        self.root.geometry("480x470")
         self.root.resizable(False, False)
         self.root.configure(bg=BG_MAIN)
 
         self.lang = "en"
         self.games_db = {}
         self.search_index = []
-        self.selected_proc = None
         self.selected_game = None
+        self.selected_proc = None
         self.running = False
         self.proc = None
         self.fake_exe = None
         self.acf_path = None
         self.install_dir = None
+        self.created_acf = False
         self.created_install_dir = False
+        self.created_in_steam = False
         self.work_dir = Path(os.environ.get("TEMP", "/tmp")) / "discord_quest_stub"
 
+        self._configure_ttk_style()
         self._build_ui()
         self._apply_language()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_db_async()
+
+    def _configure_ttk_style(self):
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground=BG_INPUT,
+            background=BG_LIST,
+            foreground=TEXT_MAIN,
+            arrowcolor=TEXT_MAIN,
+            bordercolor=BORDER,
+            lightcolor=BORDER,
+            darkcolor=BORDER,
+            selectbackground=BLURPLE,
+            selectforeground="#FFFFFF",
+            padding=5,
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", BG_INPUT)],
+            foreground=[("readonly", TEXT_MAIN)],
+            background=[("readonly", BG_LIST)],
+        )
+        self.root.option_add("*TCombobox*Listbox.background", BG_LIST)
+        self.root.option_add("*TCombobox*Listbox.foreground", TEXT_MAIN)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", BLURPLE)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
 
     def t(self, key, **kwargs):
         val = TEXTS[self.lang][key]
@@ -283,6 +454,15 @@ class DiscordQuestApp:
         )
         self.lang_btn.pack(side="right")
 
+        self.refresh_btn = tk.Button(
+            top, text="↻", width=3,
+            bg=BG_LIST, fg=TEXT_MAIN, activebackground=BORDER,
+            activeforeground=TEXT_MAIN, relief="flat", bd=0,
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+            command=self._refresh_db_async
+        )
+        self.refresh_btn.pack(side="right", padx=(0, 6))
+
         self.search_lbl = tk.Label(
             self.root, fg=TEXT_MAIN, bg=BG_MAIN, font=("Segoe UI", 9)
         )
@@ -298,7 +478,7 @@ class DiscordQuestApp:
             bg=BG_INPUT, fg=TEXT_MAIN, insertbackground=TEXT_MAIN,
             relief="flat", bd=0, font=("Segoe UI", 11)
         )
-        self.entry.pack(fill="x", padx=10, pady=9)
+        self.entry.pack(fill="x", padx=10, pady=8)
         self.entry.bind("<KeyRelease>", self._on_key)
         self.entry.bind("<Down>", self._focus_list)
         self.entry.bind("<Return>", self._on_enter)
@@ -324,21 +504,37 @@ class DiscordQuestApp:
         self.listbox.bind("<Double-Button-1>", self._on_list_click)
         self.listbox.bind("<Return>", self._on_list_click)
 
+        self.exe_lbl = tk.Label(
+            self.root, fg=TEXT_MAIN, bg=BG_MAIN, font=("Segoe UI", 9)
+        )
+        self.exe_lbl.pack(anchor="w", padx=18, pady=(0, 3))
+
+        self.exe_var = tk.StringVar()
+        self.exe_combo = ttk.Combobox(
+            self.root, textvariable=self.exe_var,
+            state="readonly", style="Dark.TCombobox",
+            font=("Consolas", 9)
+        )
+        self.exe_combo.pack(fill="x", padx=18, pady=(0, 6))
+        self.exe_combo.bind("<<ComboboxSelected>>", self._on_exe_select)
+
         self.proc_var = tk.StringVar()
         self.proc_lbl = tk.Label(
             self.root, textvariable=self.proc_var,
-            fg=TEXT_MUTED, bg=BG_MAIN, font=("Consolas", 9)
+            fg=TEXT_MUTED, bg=BG_MAIN, font=("Consolas", 8),
+            anchor="w"
         )
-        self.proc_lbl.pack(anchor="w", padx=18, pady=(0, 6))
+        self.proc_lbl.pack(fill="x", padx=18, pady=(0, 6))
 
         self.steam_var = tk.BooleanVar(value=True)
         self.steam_chk = tk.Checkbutton(
-            self.root, text="Steam Mode", variable=self.steam_var,
+            self.root, variable=self.steam_var,
             bg=BG_MAIN, fg=TEXT_MAIN, selectcolor=BG_INPUT,
             activebackground=BG_MAIN, activeforeground=TEXT_MAIN,
-            font=("Segoe UI", 9), highlightthickness=0, bd=0
+            font=("Segoe UI", 9), highlightthickness=0, bd=0,
+            anchor="w"
         )
-        self.steam_chk.pack(anchor="w", padx=18, pady=(0, 10))
+        self.steam_chk.pack(fill="x", padx=15, pady=(0, 10))
 
         self.btn = tk.Button(
             self.root, bg=BLURPLE, fg="#FFFFFF",
@@ -356,6 +552,8 @@ class DiscordQuestApp:
         self.root.title(self.t("title"))
         self.lang_btn.config(text=self.lang.upper())
         self.search_lbl.config(text=self.t("search_label"))
+        self.exe_lbl.config(text=self.t("exe_label"))
+        self.steam_chk.config(text=self.t("steam_mode"))
 
         if not self.games_db:
             self._set_status(self.t("loading"), TEXT_MUTED)
@@ -374,16 +572,35 @@ class DiscordQuestApp:
     def _load_db_async(self):
         def worker():
             try:
-                if DB_FILE.exists():
-                    with open(DB_FILE, "r", encoding="utf-8") as f:
-                        games = json.load(f)
-                else:
-                    self.root.after(0, lambda: self._set_status(self.t("downloading"), TEXT_MUTED))
-                    games = fetch_and_save_db()
+                games, is_current = load_local_db()
+                if games and is_current:
+                    self.root.after(0, lambda: self._apply_db(games))
+                    return
 
-                self.root.after(0, lambda: self._apply_db(games))
+                # Show legacy DB immediately if present while upgrading in background.
+                if games:
+                    self.root.after(0, lambda: self._apply_db(games))
+
+                self.root.after(0, lambda: self._set_status(self.t("downloading"), TEXT_MUTED))
+                fresh = fetch_and_save_db()
+                self.root.after(0, lambda: self._apply_db(fresh))
+            except Exception as e:
+                if not self.games_db:
+                    self.root.after(0, lambda: self._set_status(self.t("db_error", e=e), RED))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_db_async(self):
+        def worker():
+            self.root.after(0, lambda: self.refresh_btn.config(state="disabled"))
+            self.root.after(0, lambda: self._set_status(self.t("downloading"), TEXT_MUTED))
+            try:
+                fresh = fetch_and_save_db()
+                self.root.after(0, lambda: self._apply_db(fresh))
             except Exception as e:
                 self.root.after(0, lambda: self._set_status(self.t("db_error", e=e), RED))
+            finally:
+                self.root.after(0, lambda: self.refresh_btn.config(state="normal"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -391,8 +608,11 @@ class DiscordQuestApp:
         self.games_db = games
         names = sorted(games.keys())
         self.search_index = [(n.lower(), n) for n in names]
-        self._set_status(self.t("loaded", n=len(names)), GREEN)
         if not self.running:
+            self._set_status(self.t("loaded", n=len(names)), GREEN)
+        if self.search_var.get().strip():
+            self._update_suggestions(keep_query=True)
+        elif not self.running:
             self._update_proc_label()
 
     def _set_status(self, text, color):
@@ -404,24 +624,24 @@ class DiscordQuestApp:
             return
         self._update_suggestions()
 
-    def _update_suggestions(self):
+    def _update_suggestions(self, keep_query=False):
         q = self.search_var.get().strip().lower()
         self.listbox.delete(0, "end")
-        self.selected_game = None
-        self.selected_proc = None
+        if not keep_query:
+            self.selected_game = None
+            self.selected_proc = None
 
         if not self.search_index:
             return
 
         if not q:
-            matches = self.search_index[:50]
+            matches = [orig for _, orig in self.search_index[:50]]
         else:
             words = q.split()
             prefix = [orig for low, orig in self.search_index if low.startswith(q)]
             contains = [
                 orig for low, orig in self.search_index
-                if q not in low or not low.startswith(q)
-                if all(w in low for w in words)
+                if not low.startswith(q) and all(w in low for w in words)
             ]
             seen = set(prefix)
             matches = list(prefix)
@@ -438,6 +658,17 @@ class DiscordQuestApp:
         if matches:
             self.listbox.selection_set(0)
             self._update_proc_label(matches[0])
+        else:
+            self._update_proc_label(None)
+
+    def _on_exe_select(self, _event=None):
+        chosen = self.exe_var.get().strip()
+        if chosen:
+            self.selected_proc = chosen
+            if self.running and self.proc:
+                self.proc_var.set(self.t("proc_pid", proc=chosen, pid=self.proc.pid))
+            else:
+                self.proc_var.set(self.t("proc_info", proc=chosen))
 
     def _update_proc_label(self, game_name=None):
         if game_name is None:
@@ -448,15 +679,26 @@ class DiscordQuestApp:
                 game_name = self.selected_game
 
         if game_name and game_name in self.games_db:
+            changed_game = game_name != self.selected_game
             self.selected_game = game_name
-            procs = self.games_db[game_name]["procs"]
-            self.selected_proc = procs[0]
-            if self.running and self.proc:
-                self.proc_var.set(self.t("proc_pid", proc=self.selected_proc, pid=self.proc.pid))
+            procs = self.games_db[game_name].get("procs") or []
+            self.exe_combo["values"] = procs
+            if procs:
+                if changed_game or self.selected_proc not in procs:
+                    self.selected_proc = procs[0]
+                self.exe_var.set(self.selected_proc)
+                if self.running and self.proc:
+                    self.proc_var.set(self.t("proc_pid", proc=self.selected_proc, pid=self.proc.pid))
+                else:
+                    self.proc_var.set(self.t("proc_info", proc=self.selected_proc))
             else:
-                self.proc_var.set(self.t("proc_info", proc=self.selected_proc))
+                self.selected_proc = None
+                self.exe_var.set("")
+                self.proc_var.set(self.t("proc_none"))
         else:
             self.selected_proc = None
+            self.exe_combo["values"] = []
+            self.exe_var.set("")
             self.proc_var.set(self.t("proc_none"))
 
     def _on_list_select(self, _event=None):
@@ -525,11 +767,23 @@ class DiscordQuestApp:
         self.search_var.set(game)
         self._update_proc_label(game)
         game_data = self.games_db[game]
-        proc_name = self.selected_proc or game_data["procs"][0]
-        appid = game_data.get("steam_app_id")
+        rel_proc = self.selected_proc or (game_data.get("procs") or [None])[0]
+        if not rel_proc:
+            messagebox.showwarning(self.t("warn_notfound"), self.t("warn_notfound_msg"))
+            return
 
+        parts = exe_rel_parts(rel_proc)
+        if not parts:
+            messagebox.showerror(self.t("err_launch"), f"Invalid executable path: {rel_proc}")
+            return
+
+        appid = game_data.get("steam_app_id")
         base_exe = Path(sys.executable)
+        self.created_acf = False
         self.created_install_dir = False
+        self.created_in_steam = False
+        self.acf_path = None
+        self.install_dir = None
 
         if self.steam_var.get():
             if not appid:
@@ -537,69 +791,70 @@ class DiscordQuestApp:
                 self.root.update_idletasks()
                 appid = find_steam_appid(game)
                 if not appid:
-                    messagebox.showwarning(self.t("steam_not_found"), self.t("steam_not_found"))
+                    self._set_status(self.t("loaded", n=len(self.games_db)), GREEN)
+                    messagebox.showwarning(self.t("title"), self.t("steam_not_found"))
                     return
                 self.games_db[game]["steam_app_id"] = str(appid)
                 self._set_status(self.t("steam_found", appid=appid), GREEN)
                 self.root.update_idletasks()
 
-            steam_dir = find_steam_dir()
-            if steam_dir:
-                install_path = steam_dir / "steamapps" / "common" / game
-                self.created_install_dir = not install_path.exists()
-
-            ok, result, acf_path, install_dir = create_steam_files(
-                game, str(appid), Path(proc_name).name, base_exe
+            ok, result, acf_path, install_dir, created_acf, created_dir = create_steam_files(
+                game, str(appid), rel_proc, base_exe
             )
             if not ok:
-                messagebox.showerror(self.t(result), self.t(result))
+                messagebox.showerror(self.t("err_steam"), result)
                 return
             self.fake_exe = Path(result)
             self.acf_path = acf_path
             self.install_dir = install_dir
+            self.created_acf = created_acf
+            self.created_install_dir = created_dir
+            self.created_in_steam = True
         else:
-            kill_process_by_name(Path(proc_name).name)
-            self.work_dir.mkdir(parents=True, exist_ok=True)
-            self.fake_exe = self.work_dir / Path(proc_name).name
-            for _ in range(5):
-                try:
-                    if self.fake_exe.exists():
-                        self.fake_exe.unlink()
-                    break
-                except PermissionError:
-                    time.sleep(0.2)
+            self.fake_exe = self.work_dir.joinpath(*parts)
             try:
+                self.fake_exe.parent.mkdir(parents=True, exist_ok=True)
+                for _ in range(5):
+                    try:
+                        if self.fake_exe.exists():
+                            self.fake_exe.unlink()
+                        break
+                    except PermissionError:
+                        time.sleep(0.2)
                 shutil.copy2(base_exe, self.fake_exe)
             except Exception as e:
                 messagebox.showerror(self.t("err_copy"), str(e))
                 return
 
         try:
-            if sys.platform == "win32":
-                self.proc = subprocess.Popen(
-                    [str(self.fake_exe), "--stub-title", game],
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
+            if getattr(sys, "frozen", False):
+                args = [str(self.fake_exe), "--stub-title", game, "--stub-proc", rel_proc]
             else:
-                self.proc = subprocess.Popen([str(self.fake_exe), "--stub-title", game])
+                args = [str(self.fake_exe), str(Path(__file__).resolve()), "--stub-title", game, "--stub-proc", rel_proc]
+            if sys.platform == "win32":
+                self.proc = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                self.proc = subprocess.Popen(args)
         except Exception as e:
+            self._cleanup_files()
             messagebox.showerror(self.t("err_launch"), str(e))
             return
 
         self.running = True
-        self.proc_var.set(self.t("proc_pid", proc=proc_name, pid=self.proc.pid))
+        self.proc_var.set(self.t("proc_pid", proc=rel_proc, pid=self.proc.pid))
         self.btn.config(text=self.t("btn_stop"), bg=RED, activebackground="#A1282C")
         self._set_status(self.t("active", game=game), GREEN)
+        self.root.after(1000, self._check_proc)
 
-    def _stop_stub(self, status_text, color):
-        if self.fake_exe:
-            kill_process_by_name(self.fake_exe.name)
-        elif self.proc and self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-            except Exception:
-                pass
+    def _check_proc(self):
+        if not self.running:
+            return
+        if self.proc and self.proc.poll() is not None:
+            self._stop_stub(self.t("stopped"), TEXT_MUTED)
+            return
+        self.root.after(1000, self._check_proc)
 
+    def _cleanup_files(self):
         if self.fake_exe:
             for _ in range(5):
                 try:
@@ -607,8 +862,12 @@ class DiscordQuestApp:
                     break
                 except PermissionError:
                     time.sleep(0.2)
+            if not self.created_in_steam:
+                _cleanup_empty_parents(self.fake_exe.parent, self.work_dir)
+            elif self.install_dir and not self.created_install_dir:
+                _cleanup_empty_parents(self.fake_exe.parent, self.install_dir)
 
-        if self.acf_path:
+        if self.created_acf and self.acf_path:
             try:
                 self.acf_path.unlink(missing_ok=True)
             except Exception:
@@ -620,24 +879,53 @@ class DiscordQuestApp:
             except Exception:
                 pass
 
+    def _stop_stub(self, status_text, color):
+        kill_process(self.proc)
+        self._cleanup_files()
+
         self.proc = None
+        self.fake_exe = None
         self.running = False
         self.acf_path = None
         self.install_dir = None
+        self.created_acf = False
         self.created_install_dir = False
+        self.created_in_steam = False
         self._set_status(status_text, color)
         self.btn.config(text=self.t("btn_start"), bg=BLURPLE, activebackground=BLURPLE_HOV)
         self._update_proc_label()
+
+    def _on_close(self):
+        if self.running:
+            kill_process(self.proc)
+            self._cleanup_files()
+        self.root.destroy()
 
 
 def main():
     if "--stub-title" in sys.argv:
         idx = sys.argv.index("--stub-title")
         title = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else "Game"
+        proc_text = ""
+        if "--stub-proc" in sys.argv:
+            pidx = sys.argv.index("--stub-proc")
+            proc_text = sys.argv[pidx + 1] if len(sys.argv) > pidx + 1 else ""
+
         root = tk.Tk()
         root.title(title)
         root.geometry("420x200")
-        tk.Label(root, text="Discord Quest Stub Active", font=("Segoe UI", 12)).pack(expand=True)
+        root.configure(bg=BG_MAIN)
+        frame = tk.Frame(root, bg=BG_MAIN)
+        frame.pack(expand=True, padx=16)
+        tk.Label(
+            frame, text="Discord Quest Stub Active",
+            fg=TEXT_MAIN, bg=BG_MAIN, font=("Segoe UI", 12, "bold")
+        ).pack(pady=(0, 8))
+        if proc_text:
+            tk.Label(
+                frame, text=proc_text,
+                fg=TEXT_MUTED, bg=BG_MAIN, font=("Consolas", 9)
+            ).pack()
         root.mainloop()
         return
 
